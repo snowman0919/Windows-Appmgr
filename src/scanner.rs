@@ -40,6 +40,10 @@ fn scan_root(root: DesktopRoot, root_path: &Path) -> Vec<DesktopEntry> {
 }
 
 fn build_entry(root: DesktopRoot, path: PathBuf) -> Option<DesktopEntry> {
+    if should_skip_path(&path) {
+        return None;
+    }
+
     let metadata = fs::metadata(&path).ok();
     let exists = metadata.is_some();
     let size_bytes = metadata.as_ref().map(|meta| meta.len());
@@ -81,6 +85,21 @@ fn build_entry(root: DesktopRoot, path: PathBuf) -> Option<DesktopEntry> {
         size_bytes,
         modified_unix_secs,
     })
+}
+
+fn should_skip_path(path: &Path) -> bool {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase());
+
+    match file_name.as_deref() {
+        Some("desktop.ini") => return true,
+        Some("desktop organizer.lnk") => return true,
+        Some(name) if name.starts_with("workspace ") && name.ends_with(".lnk") => return true,
+        _ => {}
+    }
+
+    false
 }
 
 fn infer_entry_kind(path: &Path, extension: Option<&str>) -> EntryKind {

@@ -68,11 +68,76 @@ fn render_standard_launcher(ui: &mut Ui, app: &mut DesktopOrganizerApp) {
         app.launcher_matching_entry_ids()
     };
 
+    if let Some(group_id) = app.launcher_category_filter.clone() {
+        render_drop_target_hint(ui, app, &group_id);
+        ui.add_space(10.0);
+    }
+
     egui::ScrollArea::vertical().show(ui, |ui| {
         for entry_id in entry_ids {
             render_entry_row(ui, app, &entry_id);
             ui.add_space(8.0);
         }
+    });
+}
+
+fn render_drop_target_hint(ui: &mut Ui, app: &mut DesktopOrganizerApp, group_id: &str) {
+    let drag_active = ui.input(|input| !input.raw.hovered_files.is_empty());
+    let pointer_pos = ui.input(|input| input.pointer.latest_pos().or(input.pointer.hover_pos()));
+    let internal_drag_active = app.entry_dragged_id.is_some();
+
+    ui.horizontal(|ui| {
+        let assign_response = egui::Frame::group(ui.style())
+            .fill(if drag_active || internal_drag_active {
+                if pointer_pos
+                    .zip(app.assign_drop_rect.map(|rect| rect.expand2(egui::vec2(14.0, 18.0))))
+                    .is_some_and(|(pos, rect)| rect.contains(pos))
+                {
+                    Color32::from_rgb(34, 60, 92)
+                } else {
+                    Color32::from_rgb(22, 27, 37)
+                }
+            } else {
+                Color32::from_rgb(22, 27, 37)
+            })
+            .corner_radius(14.0)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width() * 0.5 - 6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Drop to keep items inside {}",
+                        app.launcher_group_title(group_id)
+                    ))
+                    .strong(),
+                );
+            })
+            .response;
+
+        ui.add_space(8.0);
+
+        let remove_response = egui::Frame::group(ui.style())
+            .fill(if internal_drag_active || drag_active {
+                if pointer_pos
+                    .zip(app.expanded_remove_drop_rect())
+                    .is_some_and(|(pos, rect)| rect.contains(pos))
+                {
+                    Color32::from_rgb(76, 56, 35)
+                } else {
+                    Color32::from_rgb(44, 35, 28)
+                }
+            } else {
+                Color32::from_rgb(22, 27, 37)
+            })
+            .corner_radius(14.0)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("Drop to remove from folder and show on desktop").strong());
+            })
+            .response;
+
+        app.set_launcher_drop_targets(Some(assign_response.rect), Some(remove_response.rect));
     });
 }
 
@@ -115,6 +180,12 @@ fn render_entry_row(ui: &mut Ui, app: &mut DesktopOrganizerApp, entry_id: &str) 
                             app.close_launcher_overlay();
                         }
                     }
+                    if app.launcher_category_filter.is_some()
+                        && record.metadata.assigned_category_id.is_some()
+                        && ui.button("Show on Desktop").clicked()
+                    {
+                        app.assign_category(index, None);
+                    }
                     ui.label(kind_badge(&record.entry.kind));
                 });
             });
@@ -122,9 +193,13 @@ fn render_entry_row(ui: &mut Ui, app: &mut DesktopOrganizerApp, entry_id: &str) 
             let response = ui.interact(
                 ui.min_rect(),
                 ui.id().with(("launcher_row", entry_id)),
-                Sense::click(),
+                Sense::click_and_drag(),
             );
             if response.clicked() {
+                app.select_launcher_entry(entry_id);
+            }
+            if response.drag_started() || response.dragged() {
+                app.entry_dragged_id = Some(entry_id.to_owned());
                 app.select_launcher_entry(entry_id);
             }
             if response.double_clicked() {
@@ -134,6 +209,19 @@ fn render_entry_row(ui: &mut Ui, app: &mut DesktopOrganizerApp, entry_id: &str) 
                 } else {
                     app.record_open(index);
                     app.close_launcher_overlay();
+                }
+            }
+            if response.drag_stopped() {
+                if app.entry_dragged_id.as_deref() == Some(entry_id)
+                    && app.is_pointer_over_remove_drop_zone(
+                        ui.input(|input| input.pointer.latest_pos().or(input.pointer.hover_pos())),
+                    )
+                {
+                    app.assign_category(index, None);
+                    app.entry_dragged_id = None;
+                    app.set_status(
+                        "Removed item from folder and restored it on the desktop".to_owned(),
+                    );
                 }
             }
         });
@@ -239,6 +327,28 @@ fn render_portal_palette(ui: &mut Ui, app: &mut DesktopOrganizerApp) {
             FontId::proportional(12.0),
             Color32::from_rgb(228, 233, 241),
         );
+
+        let hit_rect = egui::Rect::from_center_size(center, egui::vec2(76.0, 84.0));
+        let response = ui.interact(
+            hit_rect,
+            ui.id().with(("portal_palette_item", entry_id)),
+            Sense::click(),
+        );
+        response.context_menu(|ui| {
+            ui.label(RichText::new(record.display_name()).strong());
+            if ui.button("Open").clicked() {
+                app.select_launcher_entry(entry_id);
+                app.activate_selected_launcher_entry();
+                ui.close_menu();
+            }
+            if record.metadata.assigned_category_id.is_some()
+                && ui.button("Show on Desktop").clicked()
+            {
+                app.pending_show_on_desktop_entry_id = Some(entry_id.clone());
+                ui.ctx().request_repaint();
+                ui.close_menu();
+            }
+        });
     }
 
     painter.circle_filled(palette.origin, 34.0, Color32::from_rgb(28, 34, 45));

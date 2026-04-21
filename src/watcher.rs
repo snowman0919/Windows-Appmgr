@@ -8,12 +8,13 @@ pub struct DesktopWatcher {
 }
 
 impl DesktopWatcher {
-    pub fn new(paths: &[PathBuf]) -> Result<Self, String> {
+    pub fn new(paths: &[PathBuf], repaint_ctx: egui::Context) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let mut watcher = RecommendedWatcher::new(
             move |result: notify::Result<notify::Event>| {
                 if result.is_ok() {
                     let _ = tx.send(());
+                    repaint_ctx.request_repaint();
                 }
             },
             Config::default(),

@@ -13,15 +13,16 @@ pub struct GlobalHotkey {
 }
 
 impl GlobalHotkey {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(repaint_ctx: egui::Context) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
         {
-            let (worker, rx) = windows_impl::HotkeyWorker::spawn()?;
+            let (worker, rx) = windows_impl::HotkeyWorker::spawn(repaint_ctx)?;
             return Ok(Self { rx, worker });
         }
 
         #[cfg(not(target_os = "windows"))]
         {
+            let _ = repaint_ctx;
             let (_tx, rx) = std::sync::mpsc::channel();
             Ok(Self { rx })
         }
@@ -64,7 +65,7 @@ mod windows_impl {
     }
 
     impl HotkeyWorker {
-        pub fn spawn() -> Result<(Self, Receiver<HotkeyEvent>), String> {
+        pub fn spawn(repaint_ctx: egui::Context) -> Result<(Self, Receiver<HotkeyEvent>), String> {
             let (event_tx, event_rx) = mpsc::channel();
             let (ready_tx, ready_rx) = mpsc::channel();
             let thread_id = Arc::new(AtomicU32::new(0));
@@ -102,6 +103,7 @@ mod windows_impl {
 
                     if message.message == WM_HOTKEY && message.wParam == WPARAM(HOTKEY_ID as usize) {
                         let _ = event_tx.send(HotkeyEvent::ToggleLauncher);
+                        repaint_ctx.request_repaint();
                     }
 
                     unsafe {

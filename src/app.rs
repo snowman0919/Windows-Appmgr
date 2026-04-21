@@ -1,17 +1,21 @@
 use crate::hotkey::GlobalHotkey;
 use crate::diagnostics;
+use crate::build_info::BuildInfo;
 use crate::model::{
     Category, DesktopEntry, EntryMetadata, EntryRecord, PaletteInteractionMode, PersistedState,
 };
 use crate::scanner;
 use crate::services::preview::PreviewContent;
+use crate::services::updater::UpdateEvent;
 use crate::storage::{metadata_map, write_metadata_map, JsonStorage};
 use crate::tray_integration::{AppTray, TraySignal};
 use crate::ui::{launcher, manager, preview};
 use crate::watcher::DesktopWatcher;
+use crate::windows_util;
 use eframe::egui;
 use egui::viewport::WindowLevel;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const UNCLASSIFIED_GROUP_ID: &str = "__unclassified__";
@@ -19,6 +23,7 @@ const RADIAL_ITEM_LIMIT: usize = 8;
 const HOLD_TO_RADIAL_DELAY_MS: u64 = 180;
 const PORTAL_WINDOW_SIZE: egui::Vec2 = egui::vec2(360.0, 320.0);
 const PORTAL_PALETTE_ORIGIN: egui::Pos2 = egui::pos2(180.0, 172.0);
+const EXTERNAL_DRAG_CLOSE_GRACE_MS: u64 = 1200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppView {
@@ -26,7 +31,7 @@ pub enum AppView {
     Launcher,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ManagerSection {
     Categories,
     Entries,
@@ -57,6 +62,14 @@ pub struct RadialPaletteState {
     pub hovered_entry_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowModeState {
+    Manager,
+    Launcher,
+    Portal,
+    Background,
+}
+
 pub struct DesktopOrganizerApp {
     pub view: AppView,
     pub previous_view_before_overlay: AppView,
@@ -85,11 +98,18 @@ pub struct DesktopOrganizerApp {
     pub tray_menu_screen_pos: Option<egui::Pos2>,
     pub launcher_hold: Option<LauncherHoldState>,
     pub radial_palette: Option<RadialPaletteState>,
+    pub entry_dragged_id: Option<String>,
+    pub assign_drop_rect: Option<egui::Rect>,
+    pub remove_drop_rect: Option<egui::Rect>,
+    pub pending_show_on_desktop_entry_id: Option<String>,
     storage: JsonStorage,
     hotkey: Option<GlobalHotkey>,
     tray: Option<AppTray>,
     watcher: Option<DesktopWatcher>,
+    update_rx: Option<Receiver<UpdateEvent>>,
     last_watch_refresh_at: Option<Instant>,
+    last_external_drag_at: Option<Instant>,
+    last_window_mode: Option<WindowModeState>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -97,6 +117,7 @@ pub struct StartupIntent {
     pub open_launcher: bool,
     pub category_id: Option<String>,
     pub portal_mode: bool,
+    pub start_in_background: bool,
 }
 
 impl DesktopOrganizerApp {
@@ -104,9 +125,11 @@ impl DesktopOrganizerApp {
         let storage = JsonStorage::new();
         let state = storage.load().unwrap_or_default();
         let entries = build_entry_records(scanner::scan_desktop_entries(), &state);
-        let hotkey = GlobalHotkey::new().ok();
-        let tray = AppTray::new().ok();
-        let watcher = Self::build_watcher();
+        let build_info = BuildInfo::current();
+        let hotkey = GlobalHotkey::new(_cc.egui_ctx.clone()).ok();
+        let tray = AppTray::new(_cc.egui_ctx.clone()).ok();
+        let watcher = Self::build_watcher(_cc.egui_ctx.clone());
+        let update_rx = crate::services::updater::spawn_update_check(build_info, _cc.egui_ctx.clone());
         let hotkey_status = if hotkey.is_some() {
             "Hotkey active"
         } else {
@@ -158,11 +181,18 @@ impl DesktopOrganizerApp {
             tray_menu_screen_pos: None,
             launcher_hold: None,
             radial_palette: None,
+            entry_dragged_id: None,
+            assign_drop_rect: None,
+            remove_drop_rect: None,
+            pending_show_on_desktop_entry_id: None,
             storage,
             hotkey,
             tray,
             watcher,
+            update_rx,
             last_watch_refresh_at: None,
+            last_external_drag_at: None,
+            last_window_mode: None,
         };
 
         diagnostics::log_info(&format!(
@@ -182,7 +212,7 @@ impl DesktopOrganizerApp {
         self.background_mode_enabled = self.state.settings.close_to_background;
         if self.portal_mode {
             self.background_mode_enabled = false;
-            self.portal_anchor_screen_pos = current_cursor_screen_pos();
+            self.portal_anchor_screen_pos = windows_util::current_cursor_screen_pos();
             self.portal_opened_at = Some(Instant::now());
         }
 
@@ -204,18 +234,18 @@ impl DesktopOrganizerApp {
                 origin: portal_palette_origin(),
                 hovered_entry_id: None,
             });
-        } else if self.state.settings.start_hidden_in_background {
+        } else if startup_intent.start_in_background || self.state.settings.start_hidden_in_background {
             self.background_hidden = true;
         }
     }
 
-    fn build_watcher() -> Option<DesktopWatcher> {
+    fn build_watcher(repaint_ctx: egui::Context) -> Option<DesktopWatcher> {
         let paths = scanner::watched_desktop_roots();
         if paths.is_empty() {
             return None;
         }
 
-        DesktopWatcher::new(&paths).ok()
+        DesktopWatcher::new(&paths, repaint_ctx).ok()
     }
 
     pub fn refresh_scan(&mut self) {
@@ -249,6 +279,149 @@ impl DesktopOrganizerApp {
         self.status_message = format!("Desktop change detected. Scanned {} items", self.entries.len());
     }
 
+    pub fn process_launcher_file_drop(&mut self, ctx: &egui::Context) {
+        let Some(category_id) = self.launcher_category_filter.clone() else {
+            return;
+        };
+
+        if self.is_external_drag_active(ctx) {
+            self.last_external_drag_at = Some(Instant::now());
+        }
+
+        let dropped_paths = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect::<Vec<_>>()
+        });
+
+        if dropped_paths.is_empty() {
+            return;
+        }
+
+        self.last_external_drag_at = Some(Instant::now());
+
+        let pointer_pos = ctx.input(|input| input.pointer.latest_pos());
+        let remove_from_category = pointer_pos
+            .zip(self.remove_drop_rect)
+            .is_some_and(|(pos, rect)| rect.contains(pos));
+
+        let mut assigned = 0usize;
+        let mut missing = Vec::new();
+
+        for path in dropped_paths {
+            let normalized = normalize_path_for_match(&path);
+            let Some(index) = self
+                .entries
+                .iter()
+                .position(|record| record.entry.normalized_path == normalized)
+            else {
+                missing.push(path.display().to_string());
+                continue;
+            };
+
+            self.assign_category(
+                index,
+                if remove_from_category {
+                    None
+                } else {
+                    Some(category_id.clone())
+                },
+            );
+            assigned += 1;
+        }
+
+        if assigned > 0 && missing.is_empty() {
+            self.set_status(if remove_from_category {
+                format!("Returned {} item(s) to desktop", assigned)
+            } else {
+                format!(
+                    "Assigned {} item(s) to {}",
+                    assigned,
+                    self.launcher_group_title(&category_id)
+                )
+            });
+        } else if assigned > 0 {
+            self.set_status(format!(
+                "{} {} item(s). Not found in desktop index: {}",
+                if remove_from_category { "Returned" } else { "Assigned" },
+                assigned,
+                missing.join(", ")
+            ));
+        } else if !missing.is_empty() {
+            self.set_status(format!(
+                "Dropped item is not part of the scanned desktop set: {}",
+                missing.join(", ")
+            ));
+        }
+    }
+
+    pub fn process_internal_drag_drop(&mut self, ctx: &egui::Context) {
+        let Some(entry_id) = self.entry_dragged_id.clone() else {
+            return;
+        };
+
+        let pointer_released =
+            ctx.input(|input| input.pointer.any_released());
+        if !pointer_released {
+            return;
+        }
+
+        let pointer_pos = ctx.input(|input| input.pointer.latest_pos());
+        let remove_from_category = self.is_pointer_over_remove_drop_zone(pointer_pos);
+        self.entry_dragged_id = None;
+
+        if !remove_from_category {
+            self.set_status("Item drag cancelled".to_owned());
+            return;
+        }
+
+        let Some(index) = self.entry_index(&entry_id) else {
+            return;
+        };
+
+        self.assign_category(index, None);
+        self.set_status("Removed item from folder and restored it on the desktop".to_owned());
+    }
+
+    pub fn process_pending_launcher_actions(&mut self) {
+        let Some(entry_id) = self.pending_show_on_desktop_entry_id.take() else {
+            return;
+        };
+        let Some(index) = self.entry_index(&entry_id) else {
+            self.set_status("Selected palette item is no longer available".to_owned());
+            return;
+        };
+
+        self.assign_category(index, None);
+        self.select_launcher_entry(&entry_id);
+        self.set_status("Removed item from folder and restored it on the desktop".to_owned());
+        if self.portal_mode {
+            self.pending_close = true;
+        }
+    }
+
+    pub fn is_pointer_over_remove_drop_zone(&self, pointer_pos: Option<egui::Pos2>) -> bool {
+        pointer_pos
+            .zip(self.expanded_remove_drop_rect())
+            .is_some_and(|(pos, rect)| rect.contains(pos))
+    }
+
+    pub fn expanded_remove_drop_rect(&self) -> Option<egui::Rect> {
+        self.remove_drop_rect.map(|rect| rect.expand2(egui::vec2(14.0, 18.0)))
+    }
+
+    pub fn is_external_drag_active(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|input| !input.raw.hovered_files.is_empty())
+    }
+
+    pub fn is_external_drag_grace_active(&self) -> bool {
+        self.last_external_drag_at
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(EXTERNAL_DRAG_CLOSE_GRACE_MS))
+    }
+
     pub fn poll_hotkey(&mut self) {
         let Some(hotkey) = &self.hotkey else {
             return;
@@ -276,17 +449,44 @@ impl DesktopOrganizerApp {
 
         for signal in signals {
             match signal {
-                TraySignal::RestoreLauncher => {
+                TraySignal::OpenManager => {
                     self.restore_from_background();
-                    self.open_launcher_overlay();
+                    self.view = AppView::Manager;
+                    self.close_launcher_overlay();
                     self.tray_menu_open = false;
-                    self.status_message = "Tray icon activated. Opened quick launcher.".to_owned();
+                    self.status_message = "Tray icon activated. Opened manager.".to_owned();
                 }
                 TraySignal::OpenMenu(position) => {
                     self.tray_menu_screen_pos = Some(position);
                     self.tray_menu_open = true;
                     self.restore_from_background();
                 }
+            }
+        }
+    }
+
+    pub fn poll_updates(&mut self) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+
+        let mut messages = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            messages.push(event);
+        }
+
+        for event in messages {
+            match event {
+                UpdateEvent::Ready {
+                    release_tag,
+                    asset_path,
+                } => {
+                    self.set_status(crate::services::updater::normalize_release_status(
+                        &release_tag,
+                        &asset_path,
+                    ));
+                }
+                UpdateEvent::Error(err) => self.set_status(err),
             }
         }
     }
@@ -333,6 +533,8 @@ impl DesktopOrganizerApp {
         self.launcher_overlay_open = true;
         self.view = AppView::Launcher;
         self.launcher_category_filter = None;
+        self.assign_drop_rect = None;
+        self.remove_drop_rect = None;
         self.ensure_launcher_selection();
     }
 
@@ -340,6 +542,9 @@ impl DesktopOrganizerApp {
         self.launcher_overlay_open = false;
         self.launcher_hold = None;
         self.radial_palette = None;
+        self.entry_dragged_id = None;
+        self.assign_drop_rect = None;
+        self.remove_drop_rect = None;
         if self.portal_mode {
             self.pending_close = true;
         } else {
@@ -359,17 +564,16 @@ impl DesktopOrganizerApp {
         let mut records = self
             .entries
             .iter()
-            .filter(|record| !record.metadata.hidden)
-            .filter(|record| crate::services::search::matches_query(record, &self.launcher_query))
             .filter(|record| {
                 if let Some(filter) = &self.launcher_category_filter {
                     if filter == UNCLASSIFIED_GROUP_ID {
-                        return record.metadata.assigned_category_id.is_none();
+                        return !record.metadata.hidden && record.metadata.assigned_category_id.is_none();
                     }
                     return record.metadata.assigned_category_id.as_deref() == Some(filter.as_str());
                 }
-                true
+                !record.metadata.hidden
             })
+            .filter(|record| crate::services::search::matches_query(record, &self.launcher_query))
             .cloned()
             .collect::<Vec<_>>();
 
@@ -514,11 +718,10 @@ impl DesktopOrganizerApp {
         let mut records = self
             .entries
             .iter()
-            .filter(|record| !record.metadata.hidden)
             .filter(|record| crate::services::search::matches_query(record, &self.launcher_query))
             .filter(|record| {
                 if group_id == UNCLASSIFIED_GROUP_ID {
-                    record.metadata.assigned_category_id.is_none()
+                    !record.metadata.hidden && record.metadata.assigned_category_id.is_none()
                 } else {
                     record.metadata.assigned_category_id.as_deref() == Some(group_id)
                 }
@@ -574,7 +777,19 @@ impl DesktopOrganizerApp {
 
     pub fn close_launcher_group(&mut self) {
         self.launcher_category_filter = None;
+        self.entry_dragged_id = None;
+        self.assign_drop_rect = None;
+        self.remove_drop_rect = None;
         self.ensure_launcher_selection();
+    }
+
+    pub fn set_launcher_drop_targets(
+        &mut self,
+        assign_rect: Option<egui::Rect>,
+        remove_rect: Option<egui::Rect>,
+    ) {
+        self.assign_drop_rect = assign_rect;
+        self.remove_drop_rect = remove_rect;
     }
 
     pub fn cancel_launcher_hold(&mut self) {
@@ -842,6 +1057,8 @@ impl DesktopOrganizerApp {
         for record in &mut self.entries {
             if record.metadata.assigned_category_id.as_deref() == Some(category_id) {
                 record.metadata.assigned_category_id = None;
+                record.metadata.hidden = false;
+                let _ = crate::actions::set_entry_hidden_on_disk(&record.entry, false);
             }
         }
         self.save_state();
@@ -849,13 +1066,22 @@ impl DesktopOrganizerApp {
 
     pub fn assign_category(&mut self, index: usize, category_id: Option<String>) {
         let mut changed = false;
+        let mut hidden_sync_result = None;
         if let Some(record) = self.entries.get_mut(index) {
+            let assigned = category_id.is_some();
             record.metadata.assigned_category_id = category_id;
+            record.metadata.hidden = assigned;
+            hidden_sync_result =
+                Some(crate::actions::set_entry_hidden_on_disk(&record.entry, assigned));
             changed = true;
         }
 
         if changed {
             self.save_state();
+        }
+
+        if let Some(Err(err)) = hidden_sync_result {
+            self.set_status(err);
         }
     }
 
@@ -873,13 +1099,20 @@ impl DesktopOrganizerApp {
 
     pub fn set_hidden(&mut self, index: usize, hidden: bool) {
         let mut changed = false;
+        let mut hidden_sync_result = None;
         if let Some(record) = self.entries.get_mut(index) {
             record.metadata.hidden = hidden;
+            hidden_sync_result =
+                Some(crate::actions::set_entry_hidden_on_disk(&record.entry, hidden));
             changed = true;
         }
 
         if changed {
             self.save_state();
+        }
+
+        if let Some(Err(err)) = hidden_sync_result {
+            self.set_status(err);
         }
     }
 
@@ -993,18 +1226,22 @@ impl DesktopOrganizerApp {
 
 impl eframe::App for DesktopOrganizerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        sync_background_restore_from_os(ctx, self);
         handle_global_shortcuts(ctx, self);
         self.poll_hotkey();
         self.poll_tray();
         self.poll_watcher();
+        self.poll_updates();
+        self.process_launcher_file_drop(ctx);
+        self.process_internal_drag_drop(ctx);
+        self.process_pending_launcher_actions();
         self.update_launcher_gesture(ctx);
         intercept_close_for_background(ctx, self);
         sync_launcher_window_mode(ctx, self);
         close_popup_when_focus_lost(ctx, self);
 
-        if self.background_hidden {
-            ctx.request_repaint_after(Duration::from_millis(150));
-            return;
+        if self.launcher_hold.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
 
         if !self.launcher_overlay_open {
@@ -1018,7 +1255,10 @@ impl eframe::App for DesktopOrganizerApp {
                         self.restore_from_background();
                         self.open_launcher_overlay();
                     }
-                    ui.checkbox(&mut self.background_mode_enabled, "Background");
+                    let mut background_enabled = self.background_mode_enabled;
+                    if ui.checkbox(&mut background_enabled, "Background").changed() {
+                        self.set_close_to_background(background_enabled);
+                    }
                     if ui.button("Hide").clicked() {
                         self.hide_to_background();
                     }
@@ -1053,6 +1293,8 @@ impl eframe::App for DesktopOrganizerApp {
                 AppView::Launcher => launcher::render(ui, self),
             });
 
+        self.process_pending_launcher_actions();
+
         if self.preview_open {
             preview::render_viewport(ctx, self);
         }
@@ -1067,13 +1309,32 @@ impl eframe::App for DesktopOrganizerApp {
     }
 }
 
-fn sync_launcher_window_mode(ctx: &egui::Context, app: &DesktopOrganizerApp) {
-    if app.background_hidden {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+fn sync_launcher_window_mode(ctx: &egui::Context, app: &mut DesktopOrganizerApp) {
+    let next_mode = if app.background_hidden {
+        WindowModeState::Background
+    } else if app.portal_mode {
+        WindowModeState::Portal
+    } else if app.launcher_overlay_open {
+        WindowModeState::Launcher
+    } else {
+        WindowModeState::Manager
+    };
+
+    if app.last_window_mode == Some(next_mode) {
+        return;
+    }
+    app.last_window_mode = Some(next_mode);
+
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+
+    if next_mode == WindowModeState::Background {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(WindowLevel::Normal));
         return;
     }
 
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
 
     if app.portal_mode {
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
@@ -1111,6 +1372,18 @@ fn sync_launcher_window_mode(ctx: &egui::Context, app: &DesktopOrganizerApp) {
     }
 }
 
+fn sync_background_restore_from_os(ctx: &egui::Context, app: &mut DesktopOrganizerApp) {
+    if !app.background_hidden {
+        return;
+    }
+
+    if ctx.input(|input| input.viewport().minimized) == Some(false) {
+        app.background_hidden = false;
+        app.view = AppView::Manager;
+        app.tray_menu_open = false;
+    }
+}
+
 fn centered_popup_position(ctx: &egui::Context) -> Option<egui::Pos2> {
     let viewport = ctx.input(|input| input.viewport().clone());
     let outer_rect = viewport.outer_rect?;
@@ -1133,6 +1406,16 @@ fn close_popup_when_focus_lost(ctx: &egui::Context, app: &mut DesktopOrganizerAp
         return;
     }
 
+    // When a category is open, keep the launcher alive so Explorer drag/drop
+    // can complete without focus-loss closing the window mid-gesture.
+    if app.launcher_category_filter.is_some() {
+        return;
+    }
+
+    if app.is_external_drag_active(ctx) || app.is_external_drag_grace_active() {
+        return;
+    }
+
     if app.portal_mode {
         if app
             .portal_opened_at
@@ -1152,6 +1435,12 @@ fn close_popup_when_focus_lost(ctx: &egui::Context, app: &mut DesktopOrganizerAp
     if focused == Some(false) {
         app.close_launcher_overlay();
     }
+}
+
+fn normalize_path_for_match(path: &std::path::Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
 }
 
 fn intercept_close_for_background(ctx: &egui::Context, app: &mut DesktopOrganizerApp) {
@@ -1229,7 +1518,7 @@ fn render_tray_menu_viewport(ctx: &egui::Context, app: &mut DesktopOrganizerApp)
         egui::ViewportBuilder::default()
             .with_title("Tray Menu")
             .with_decorations(false)
-            .with_inner_size([220.0, 180.0])
+            .with_inner_size([220.0, 212.0])
             .with_resizable(false)
             .with_always_on_top()
             .with_position(position),
@@ -1264,6 +1553,13 @@ fn render_tray_menu_viewport(ctx: &egui::Context, app: &mut DesktopOrganizerApp)
                         app.open_launcher_overlay();
                         close_requested = true;
                     }
+                    if ui.button("Settings").clicked() {
+                        app.restore_from_background();
+                        app.view = AppView::Manager;
+                        app.manager_section = ManagerSection::Settings;
+                        app.launcher_overlay_open = false;
+                        close_requested = true;
+                    }
                     if ui.button("Hide to Background").clicked() {
                         app.hide_to_background();
                         close_requested = true;
@@ -1278,28 +1574,6 @@ fn render_tray_menu_viewport(ctx: &egui::Context, app: &mut DesktopOrganizerApp)
 
     if close_requested {
         app.tray_menu_open = false;
-    }
-}
-
-fn current_cursor_screen_pos() -> Option<egui::Pos2> {
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::UI::HiDpi::GetDpiForSystem;
-        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-
-        let mut point = POINT::default();
-        unsafe {
-            GetCursorPos(&mut point).ok()?;
-        }
-        let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
-        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-        return Some(egui::pos2(point.x as f32 / scale, point.y as f32 / scale));
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        None
     }
 }
 

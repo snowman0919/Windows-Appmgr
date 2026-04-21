@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  ASSET_NAME: appmgr-windows-x64.zip
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust target
+        run: rustup target add x86_64-pc-windows-msvc
+
+      - name: Compute release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $shortSha = "${env:GITHUB_SHA}".Substring(0,7)
+          $tag = "main-${env:GITHUB_RUN_NUMBER}-$shortSha"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "build_time=$(Get-Date -Format o)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build release binary
+        shell: pwsh
+        env:
+          APPMGR_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          APPMGR_BUILD_COMMIT: ${{ github.sha }}
+          APPMGR_BUILD_CHANNEL: main
+          APPMGR_BUILD_TIME: ${{ steps.meta.outputs.build_time }}
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package release asset
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/appmgr.exe dist/appmgr.exe
+          Compress-Archive -Path dist/appmgr.exe -DestinationPath $env:ASSET_NAME -Force
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          files: ${{ env.ASSET_NAME }}
